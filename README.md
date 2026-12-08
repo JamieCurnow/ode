@@ -60,7 +60,7 @@ hold ⌥ → 🎤 live preview (Apple) → release → 🗣️ Whisper on your M
   | **Claude Code** | Claude Haiku 5.5 | One idle `claude -p` process (stream-json, no tools or MCP, thinking off) |
   | **Codex** | GPT-6 Luna, low effort | One idle `codex app-server` with an ephemeral thread started (no shell tool, hooks, plugins, apps or skills) |
 
-  Models are pinned, so they don't follow your CLI's own model setting. Keeping a process ready brings cleanup to under a second instead of a 2-4s cold start. Each dictation uses a fresh process, and each one is a small request against your plan's usage limits.
+  Models are pinned, so they don't follow your CLI's own model setting. Keeping a process ready skips the 2-4s cold start: cleanup takes under a second with Claude, and about 1-3.5s with Codex. Each dictation uses a fresh process, and each one is a small request against your plan's usage limits.
 - **Style:** cleanup follows `~/Library/Application Support/Ode/style.md`. It removes filler, applies spoken corrections and matches how you write. It never answers or rewrites what you said.
 - **Vocabulary:** the style guide's Vocabulary list biases speech recognition (Whisper's prompt, Deepgram's keyterms, Apple's contextual strings) and helps the cleanup model fix misheard names.
 - **Names:** lines like `Siobhan: Shivon, Chevonne` under the style guide's Names section are swapped in code after cleanup, in every app. Misheard names are the one thing a small model can't fix reliably on its own.
