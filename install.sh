@@ -29,10 +29,11 @@ rm -rf "$DEST/Ode.app"
 mv "$TMP/Ode.app" "$DEST/"
 xattr -dr com.apple.quarantine "$DEST/Ode.app" 2>/dev/null || true
 
-if ! command -v claude >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/claude" ]]; then
+if ! command -v claude >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/claude" ]] && ! command -v codex >/dev/null 2>&1; then
   echo
-  echo "Heads up: Ode cleans up your dictation with Claude Code, which isn't installed yet."
-  echo "Get it with:  curl -fsSL https://claude.ai/install.sh | bash   (then run: claude)"
+  echo "Heads up: Ode cleans up your dictation with Claude Code or Codex, and neither is installed yet."
+  echo "Get Claude Code with:  curl -fsSL https://claude.ai/install.sh | bash   (then run: claude)"
+  echo "Or Codex with:         npm install -g @openai/codex   (then run: codex login)"
 fi
 
 open "$DEST/Ode.app"

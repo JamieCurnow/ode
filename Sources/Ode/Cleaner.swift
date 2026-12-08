@@ -1,20 +1,28 @@
 import Foundation
 
-/// Cleans up raw transcripts with Claude Code running headless on the user's subscription.
+/// Cleans up raw transcripts with Claude Code or Codex running headless on the user's subscription.
 ///
-/// Spawning `claude -p` costs 2-4s, so we always keep one process booted and idle, waiting on
-/// stdin (stream-json). A dictation uses it once, then it's thrown away and a fresh one is
-/// spawned, so every cleanup starts from an empty context.
+/// Spawning either CLI costs 2-4s, so we always keep one process booted and idle, waiting on
+/// stdin (Claude's stream-json, or Codex's app server). A dictation uses it once, then it's thrown
+/// away and a fresh one is spawned, so every cleanup starts from an empty context.
 @MainActor
-final class ClaudeCleaner {
-    /// Pinned to a full model ID rather than the `haiku` alias, so cleanup behaves the same for
-    /// everyone regardless of what the user's claude CLI maps the alias to.
-    var model = "claude-haiku-5-5"
-    var timeout: Duration = .milliseconds(2500)
+final class Cleaner {
+    /// Which CLI does the cleanup. Changing it boots the other one.
+    var agent: CleanupAgent {
+        didSet {
+            guard agent != oldValue else { return }
+            lastSpawnFailure = nil
+            if warm != nil || recycleTimer != nil { respawn() }
+        }
+    }
     /// Why the last `clean` returned nil, in words for the overlay. Nil after a successful cleanup.
     private(set) var lastFallbackReason: String?
 
-    private var warm: ClaudeProcess?
+    init(agent: CleanupAgent = .current) {
+        self.agent = agent
+    }
+
+    private var warm: CleanupProcess?
     private var lastSpawnFailure: Date?
     private var recycleTimer: Timer?
 
@@ -31,6 +39,7 @@ final class ClaudeCleaner {
 
     func stop() {
         recycleTimer?.invalidate()
+        recycleTimer = nil
         warm?.terminate()
         warm = nil
     }
@@ -42,13 +51,14 @@ final class ClaudeCleaner {
         ensureWarm()
     }
 
-    /// Returns the cleaned text, or nil if Claude failed or took longer than `timeout`.
+    /// Returns the cleaned text, or nil if the agent failed or took longer than its cleanup budget.
     func clean(_ transcript: String, appName: String?, bundleID: String?) async -> String? {
         lastFallbackReason = nil
         if warm?.isStale(styleStamp: StyleGuide.modificationDate) == true { respawn() }
         ensureWarm()
         guard let proc = warm else {
-            lastFallbackReason = "Claude isn't running"
+            lastFallbackReason = agent.locateCLI() == nil
+                ? "\(agent.title) isn't installed" : "\(agent.shortName) isn't running"
             return nil
         }
         warm = nil
@@ -61,7 +71,7 @@ final class ClaudeCleaner {
         """
 
         // Long dictations take longer to rewrite: allow roughly an extra second per 300 characters.
-        let timeout = max(self.timeout, .milliseconds(1500 + transcript.count * 10 / 3))
+        let timeout = max(agent.cleanupBudget, .milliseconds(1500 + transcript.count * 10 / 3))
         let timeoutTask = Task.detached {
             try? await Task.sleep(for: timeout)
             if !Task.isCancelled {
@@ -74,7 +84,8 @@ final class ClaudeCleaner {
         timeoutTask.cancel()
         if result == nil {
             let limit = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
-            lastFallbackReason = Date().timeIntervalSince(sentAt) >= limit - 0.05 ? "cleanup took too long" : "Claude stopped unexpectedly"
+            lastFallbackReason = Date().timeIntervalSince(sentAt) >= limit - 0.05 ? "cleanup took too long"
+                : proc.failure ?? "\(agent.shortName) stopped unexpectedly"
         }
         proc.terminate()
 
@@ -86,17 +97,17 @@ final class ClaudeCleaner {
             text = text.replacingOccurrences(of: tag, with: "")
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Cleanup only ever removes or tweaks words. If the output ballooned, Claude replied to the
+        // Cleanup only ever removes or tweaks words. If the output ballooned, the model replied to the
         // transcript instead of cleaning it, so fall back to the raw text.
         if text.count > transcript.count * 3 / 2 + 20 {
             Log.info("Cleanup output too long (\(text.count) vs \(transcript.count) chars), using raw transcript")
-            lastFallbackReason = "Claude replied instead of cleaning up"
+            lastFallbackReason = "\(agent.shortName) replied instead of cleaning up"
             return nil
         }
         return text
     }
 
-    /// Spell out which style-guide section applies, rather than leaving Haiku to infer it from the app name.
+    /// Spell out which style-guide section applies, rather than leaving the model to infer it from the app name.
     nonisolated static func isSlack(appName: String?, bundleID: String?) -> Bool {
         (bundleID ?? "").lowercased().contains("slack") || (appName ?? "").lowercased().contains("slack")
     }
@@ -126,33 +137,44 @@ final class ClaudeCleaner {
     private func ensureWarm() {
         if let proc = warm, proc.isAlive { return }
         warm = nil
-        // Back off if claude keeps dying straight away, so we don't spin.
+        // Back off if the CLI keeps dying straight away, so we don't spin.
         if let failed = lastSpawnFailure, Date().timeIntervalSince(failed) < 30 { return }
-        guard let claude = ClaudeProcess.locateCLI() else {
-            Log.error("claude CLI not found")
+        guard let cli = agent.locateCLI() else {
+            Log.error("\(agent.title) CLI not found")
             lastSpawnFailure = Date()
             return
         }
         do {
-            let proc = try ClaudeProcess(
-                executable: claude,
-                model: model,
-                systemPrompt: StyleGuide.systemPrompt(),
-                styleStamp: StyleGuide.modificationDate
-            )
+            let proc: CleanupProcess
+            switch agent {
+            case .claude:
+                proc = try ClaudeProcess(
+                    executable: cli,
+                    model: agent.cleanupModel,
+                    systemPrompt: StyleGuide.systemPrompt(),
+                    styleStamp: StyleGuide.modificationDate
+                )
+            case .codex:
+                proc = try CodexProcess(
+                    executable: cli,
+                    model: agent.cleanupModel,
+                    systemPrompt: StyleGuide.systemPrompt(),
+                    styleStamp: StyleGuide.modificationDate
+                )
+            }
             proc.onEarlyExit = { [weak self] in
                 Task { @MainActor in self?.lastSpawnFailure = Date() }
             }
             warm = proc
         } catch {
-            Log.error("Failed to spawn claude: \(error)")
+            Log.error("Failed to spawn \(agent.title): \(error)")
             lastSpawnFailure = Date()
         }
     }
 }
 
 /// One headless `claude -p` process speaking stream-json over stdin/stdout.
-final class ClaudeProcess: @unchecked Sendable {
+final class ClaudeProcess: CleanupProcess, @unchecked Sendable {
     private let process = Process()
     private let stdinPipe = Pipe()
     private let stdoutPipe = Pipe()
@@ -164,6 +186,7 @@ final class ClaudeProcess: @unchecked Sendable {
     private let styleStamp: Date?
 
     var onEarlyExit: (() -> Void)?
+    let failure: String? = nil
 
     var isAlive: Bool { process.isRunning }
     var age: TimeInterval { Date().timeIntervalSince(spawnedAt) }
@@ -187,15 +210,12 @@ final class ClaudeProcess: @unchecked Sendable {
             "--no-chrome",
             "--system-prompt", systemPrompt,
         ]
-        var env = ProcessInfo.processInfo.environment
+        var env = CleanupAgent.environment(for: executable)
         env["MAX_THINKING_TOKENS"] = "0"
         // Don't let a user's model overrides redirect the pinned model.
         for key in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"] {
             env.removeValue(forKey: key)
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        env["PATH"] = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", env["PATH"] ?? ""]
-            .joined(separator: ":")
         process.environment = env
         process.currentDirectoryURL = AppPaths.workDir
         process.standardInput = stdinPipe
@@ -283,18 +303,5 @@ final class ClaudeProcess: @unchecked Sendable {
         continuation = nil
         lock.unlock()
         cont?.resume(returning: value)
-    }
-
-    /// GUI apps don't inherit the shell PATH, so look in the usual install spots.
-    static func locateCLI() -> URL? {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
-            UserDefaults.standard.string(forKey: "claudePath"),
-            "\(home)/.local/bin/claude",
-            "\(home)/.claude/local/claude",
-            "/opt/homebrew/bin/claude",
-            "/usr/local/bin/claude",
-        ].compactMap { $0 }
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }.map(URL.init(fileURLWithPath:))
     }
 }

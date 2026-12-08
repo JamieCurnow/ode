@@ -2,41 +2,11 @@ import AppKit
 import AVFoundation
 import SwiftUI
 
-/// What the setup screen knows about the user's Claude Code install.
-enum ClaudeStatus: Equatable {
-    case checking
-    case notInstalled
-    case loggedOut
-    case ready(email: String?, plan: String?)
-
-    static func check() async -> ClaudeStatus {
-        guard let claude = ClaudeProcess.locateCLI() else { return .notInstalled }
-        return await withCheckedContinuation { cont in
-            let process = Process()
-            let pipe = Pipe()
-            process.executableURL = claude
-            process.arguments = ["auth", "status", "--json"]
-            process.standardOutput = pipe
-            process.standardError = Pipe()
-            process.terminationHandler = { _ in
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      json["loggedIn"] as? Bool == true
-                else { cont.resume(returning: .loggedOut); return }
-                cont.resume(returning: .ready(
-                    email: json["email"] as? String,
-                    plan: json["subscriptionType"] as? String
-                ))
-            }
-            do { try process.run() } catch { cont.resume(returning: .notInstalled) }
-        }
-    }
-}
-
 @MainActor
 @Observable
 final class SetupModel {
-    var claude: ClaudeStatus = .checking
+    var agent: CleanupAgent
+    var agentStatus: AgentStatus = .checking
     var micGranted = false
     var accessibilityGranted = false
     /// The style guide no longer matches the default, i.e. Personalise (or the user) has written it.
@@ -47,6 +17,7 @@ final class SetupModel {
     var deepgramKeySet = false
     var tryText = ""
 
+    @ObservationIgnored var onAgentChange: ((CleanupAgent) -> Void)?
     @ObservationIgnored var onHotkeyChange: ((Hotkey) -> Void)?
     @ObservationIgnored var onEngineChange: ((SpeechEngine) -> Void)?
     @ObservationIgnored var onSetDeepgramKey: (() -> Void)?
@@ -54,7 +25,8 @@ final class SetupModel {
     @ObservationIgnored var onDone: (() -> Void)?
     @ObservationIgnored private var timer: Timer?
 
-    init(hotkey: Hotkey, engine: SpeechEngine, whisperStatus: WhisperEngine.Status) {
+    init(agent: CleanupAgent, hotkey: Hotkey, engine: SpeechEngine, whisperStatus: WhisperEngine.Status) {
+        self.agent = agent
         self.hotkey = hotkey
         self.engine = engine
         self.whisperStatus = whisperStatus
@@ -62,7 +34,7 @@ final class SetupModel {
 
     func start() {
         refreshPermissions()
-        recheckClaude()
+        recheckAgent()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshPermissions() }
         }
@@ -76,15 +48,17 @@ final class SetupModel {
     func refreshPermissions() {
         micGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         accessibilityGranted = AXIsProcessTrusted()
-        let style = (try? String(contentsOf: AppPaths.styleFile, encoding: .utf8)) ?? ""
-        personalised = !style.isEmpty
-            && style.trimmingCharacters(in: .whitespacesAndNewlines)
-            != StyleGuide.defaultStyle.trimmingCharacters(in: .whitespacesAndNewlines)
+        personalised = StyleGuide.isPersonalised
     }
 
-    func recheckClaude() {
-        claude = .checking
-        Task { claude = await ClaudeStatus.check() }
+    func recheckAgent() {
+        agentStatus = .checking
+        let agent = self.agent
+        Task {
+            let status = await AgentStatus.check(agent)
+            // Ignore a slow answer for an agent they've since switched away from.
+            if self.agent == agent { agentStatus = status }
+        }
     }
 
     func requestMic() {
@@ -99,8 +73,8 @@ final class SetupModel {
         Accessibility.requestAccess()
     }
 
-    var claudeReady: Bool {
-        if case .ready = claude { return true }
+    var agentReady: Bool {
+        if case .ready = agentStatus { return true }
         return false
     }
 }
@@ -111,9 +85,11 @@ final class SetupWindowController {
     private var model: SetupModel?
 
     func show(
+        agent: CleanupAgent,
         hotkey: Hotkey,
         engine: SpeechEngine,
         whisperStatus: WhisperEngine.Status,
+        onAgentChange: @escaping (CleanupAgent) -> Void,
         onHotkeyChange: @escaping (Hotkey) -> Void,
         onEngineChange: @escaping (SpeechEngine) -> Void,
         onSetDeepgramKey: @escaping () -> Void,
@@ -125,8 +101,9 @@ final class SetupWindowController {
             window.makeKeyAndOrderFront(nil)
             return
         }
-        let model = SetupModel(hotkey: hotkey, engine: engine, whisperStatus: whisperStatus)
+        let model = SetupModel(agent: agent, hotkey: hotkey, engine: engine, whisperStatus: whisperStatus)
         model.deepgramKeySet = DeepgramKey.exists
+        model.onAgentChange = onAgentChange
         model.onHotkeyChange = onHotkeyChange
         model.onEngineChange = onEngineChange
         model.onSetDeepgramKey = onSetDeepgramKey
@@ -164,6 +141,11 @@ final class SetupWindowController {
         model?.whisperStatus = whisperStatus
     }
 
+    /// The menu changed the cleanup agent while the window was open. The picker's onChange re-checks it.
+    func update(agent: CleanupAgent) {
+        model?.agent = agent
+    }
+
     /// The menu changed the engine or the key while the window was open.
     func update(engine: SpeechEngine) {
         model?.engine = engine
@@ -179,13 +161,13 @@ struct SetupView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Welcome to Ode")
                     .font(.system(size: 22, weight: .semibold))
-                Text("Hold a key, talk, let go. Your words get cleaned up by Claude in your own style and pasted wherever you're typing.")
+                Text("Hold a key, talk, let go. Your words get cleaned up by Claude Code or Codex in your own style and pasted wherever you're typing.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             VStack(spacing: 0) {
-                claudeRow
+                agentRow
                 Divider()
                 StepRow(
                     number: 2, title: "Microphone",
@@ -240,11 +222,11 @@ struct SetupView: View {
                 Divider()
                 StepRow(
                     number: 7, title: "Make it sound like you",
-                    detail: "Opens Claude Code in Terminal. It uses your connected tools (like Slack or Gmail) to read some of your own recent messages, then writes your personal style guide and a list of names it should know. You approve each tool it uses.",
+                    detail: "Opens \(model.agent.title) in Terminal. It uses your connected tools (like Slack or Gmail) to read some of your own recent messages, then writes your personal style guide and a list of names it should know. You approve each tool it uses.",
                     done: model.personalised
                 ) {
-                    Button(model.personalised ? "Personalise Again" : "Personalise") { AgentSession.launch(.personalise) }
-                        .disabled(!model.claudeReady)
+                    Button(model.personalised ? "Personalise Again" : "Personalise") { AgentSession.launch(.personalise, agent: model.agent) }
+                        .disabled(!model.agentReady)
                 }
             }
             .padding(.horizontal, 16)
@@ -302,38 +284,53 @@ struct SetupView: View {
         }
     }
 
-    @ViewBuilder private var claudeRow: some View {
-        switch model.claude {
-        case .checking:
-            StepRow(number: 1, title: "Claude Code", detail: "Checking…", done: false) { ProgressView().controlSize(.small) }
-        case .notInstalled:
-            StepRow(
-                number: 1, title: "Claude Code",
-                detail: "Needed for the cleanup. Install it by running this in Terminal, then click Re-check:\ncurl -fsSL https://claude.ai/install.sh | bash",
-                done: false
-            ) {
-                VStack(alignment: .trailing) {
-                    Button("Copy Command") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("curl -fsSL https://claude.ai/install.sh | bash", forType: .string)
+    @ViewBuilder private var agentRow: some View {
+        StepRow(number: 1, title: "Cleanup AI", detail: agentDetail, done: model.agentReady) {
+            VStack(alignment: .trailing) {
+                Picker("", selection: $model.agent) {
+                    ForEach(CleanupAgent.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .labelsHidden()
+                .frame(width: 170)
+                .onChange(of: model.agent) { _, agent in
+                    model.onAgentChange?(agent)
+                    model.recheckAgent()
+                }
+                switch model.agentStatus {
+                case .checking:
+                    ProgressView().controlSize(.small)
+                case .notInstalled:
+                    HStack {
+                        Button("Copy Command") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(model.agent.installCommand, forType: .string)
+                        }
+                        Button("Re-check") { model.recheckAgent() }
                     }
-                    Button("Re-check") { model.recheckClaude() }
+                case .loggedOut:
+                    HStack {
+                        Button("Sign In") { AgentSession.launchLogin(model.agent) }
+                        Button("Re-check") { model.recheckAgent() }
+                    }
+                case .ready:
+                    EmptyView()
                 }
             }
+        }
+    }
+
+    private var agentDetail: String {
+        let agent = model.agent
+        switch model.agentStatus {
+        case .checking:
+            return "Checking \(agent.title)…"
+        case .notInstalled:
+            return "Cleanup runs through \(agent.title) on your \(agent.subscription) plan. Install it by running this in Terminal, then click Re-check:\n\(agent.installCommand)"
         case .loggedOut:
-            StepRow(number: 1, title: "Claude Code", detail: "Installed, but not signed in to your Claude account.", done: false) {
-                VStack(alignment: .trailing) {
-                    Button("Sign In") { AgentSession.launchLogin() }
-                    Button("Re-check") { model.recheckClaude() }
-                }
-            }
+            return "\(agent.title) is installed, but not signed in to your \(agent.subscription) account."
         case let .ready(email, plan):
-            let who = [email, plan.map { "\($0.capitalized) plan" }].compactMap { $0 }.joined(separator: " · ")
-            StepRow(
-                number: 1, title: "Claude Code",
-                detail: "Signed in\(who.isEmpty ? "" : " as \(who)"). Cleanup runs on your Claude subscription.",
-                done: true
-            ) { EmptyView() }
+            let who = [email, plan.map { $0 == "API key" ? $0 : "\($0.capitalized) plan" }].compactMap { $0 }.joined(separator: " · ")
+            return "\(agent.title), signed in\(who.isEmpty ? "" : " as \(who)"). Cleanup runs on your \(agent.subscription) subscription."
         }
     }
 }

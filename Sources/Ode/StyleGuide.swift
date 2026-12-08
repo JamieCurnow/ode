@@ -8,7 +8,7 @@ enum AppPaths {
         return url
     }()
 
-    /// Empty working dir for the claude process, so it never picks up a project's CLAUDE.md.
+    /// Empty working dir for the cleanup process, so it never picks up a project's CLAUDE.md or AGENTS.md.
     static let workDir: URL = {
         let url = supportDir.appendingPathComponent("work", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -33,6 +33,17 @@ enum StyleGuide {
         (try? FileManager.default.attributesOfItem(atPath: AppPaths.styleFile.path))?[.modificationDate] as? Date
     }
 
+    /// Whether the style guide has been changed from the default, ignoring the intro paragraph above the
+    /// first section (its wording has changed between versions).
+    static var isPersonalised: Bool {
+        guard let style = try? String(contentsOf: AppPaths.styleFile, encoding: .utf8), !style.isEmpty else { return false }
+        func sections(_ text: String) -> String {
+            let body = text.range(of: "\n## ").map { String(text[$0.lowerBound...]) } ?? text
+            return body.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return sections(style) != sections(defaultStyle)
+    }
+
     static func ensureExists() {
         guard !FileManager.default.fileExists(atPath: AppPaths.styleFile.path) else { return }
         try? defaultStyle.write(to: AppPaths.styleFile, atomically: true, encoding: .utf8)
@@ -52,7 +63,7 @@ enum StyleGuide {
     /// Everything Ode does to the text after cleanup (or to the raw transcript if cleanup fell back).
     static func finish(_ text: String, appName: String?, bundleID: String?) -> String {
         let fixed = applyNameFixes(text)
-        return ClaudeCleaner.isSlack(appName: appName, bundleID: bundleID) ? applySlackTags(fixed) : fixed
+        return Cleaner.isSlack(appName: appName, bundleID: bundleID) ? applySlackTags(fixed) : fixed
     }
 
     /// "First: Slack Display Name" lines under "## Slack names".
@@ -175,8 +186,8 @@ enum StyleGuide {
     # My writing style
 
     This file tells Ode how you write. It's read on every dictation, so changes apply straight away.
-    Easiest way to fill it in: menu bar ▸ Setup & Personalise… ▸ Personalise, and let Claude learn
-    your style from your own messages. Or menu bar ▸ Improve My Style with Claude…
+    Easiest way to fill it in: menu bar ▸ Setup & Personalise… ▸ Personalise, and let Claude Code
+    or Codex learn your style from your own messages. Or menu bar ▸ Improve My Style…
 
     ## Vocabulary
     (Names and jargon you use, comma separated. Helps both speech recognition and cleanup.)
