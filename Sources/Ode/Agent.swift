@@ -38,11 +38,12 @@ enum CleanupAgent: String, CaseIterable {
     }
 
     /// How long cleanup of a short dictation may take before the raw transcript is pasted instead.
-    /// Codex goes through its app server and a reasoning model, so it gets more headroom.
+    /// Codex goes through its app server and a reasoning model: on short test lines it took 1.2-3.5s,
+    /// so it gets more headroom.
     var cleanupBudget: Duration {
         switch self {
         case .claude: .milliseconds(2500)
-        case .codex: .milliseconds(4000)
+        case .codex: .milliseconds(6000)
         }
     }
 

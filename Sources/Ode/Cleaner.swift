@@ -188,7 +188,13 @@ final class ClaudeProcess: CleanupProcess, @unchecked Sendable {
     private let styleStamp: Date?
 
     private let onEarlyExit: () -> Void
-    let failure: String? = nil
+    private var failureReason: String?
+
+    var failure: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return failureReason
+    }
 
     var isAlive: Bool { process.isRunning }
     var age: TimeInterval { Date().timeIntervalSince(spawnedAt) }
@@ -294,7 +300,14 @@ final class ClaudeProcess: CleanupProcess, @unchecked Sendable {
               obj["type"] as? String == "result"
         else { return }
         if obj["is_error"] as? Bool == true {
-            Log.error("claude returned error: \(obj["result"] ?? obj["subtype"] ?? "unknown")")
+            let message = String(describing: obj["result"] ?? obj["subtype"] ?? "unknown")
+            Log.error("claude returned error: \(message)")
+            // e.g. "Not logged in · Please run /login"
+            if message.lowercased().contains("not logged in") || message.contains("/login") {
+                lock.lock()
+                failureReason = "Claude isn't signed in"
+                lock.unlock()
+            }
             resume(nil)
         } else {
             resume(obj["result"] as? String)
