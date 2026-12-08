@@ -1,11 +1,12 @@
 import AppKit
 
-/// Opens an interactive Claude Code session in Terminal, primed with a task, for tuning the style guide.
+/// Opens an interactive Claude Code or Codex session in Terminal, primed with a task, for tuning the
+/// style guide.
 ///
-/// The session runs in its own workspace (agent/) with a CLAUDE.md explaining the app, and a
-/// `./test-clean` helper so Claude can check its edits against real transcripts before finishing.
-/// It runs with the user's normal Claude Code setup, so their MCP connectors (Slack, Gmail…) are
-/// available, and they approve each tool call as usual.
+/// The session runs in its own workspace (agent/) with a CLAUDE.md or AGENTS.md explaining the app, and
+/// a `./test-clean` helper so the agent can check its edits against real transcripts before finishing.
+/// It runs with the user's normal setup, so their MCP connectors (Slack, Gmail…) are available, and
+/// they approve each tool call as usual.
 enum AgentSession {
     enum Job {
         case personalise
@@ -19,13 +20,13 @@ enum AgentSession {
         return url
     }()
 
-    static func launch(_ task: Job) {
-        guard let claude = ClaudeProcess.locateCLI() else {
-            Log.error("Can't open a Claude session: claude CLI not found")
+    static func launch(_ task: Job, agent: CleanupAgent) {
+        guard let cli = agent.locateCLI() else {
+            Log.error("Can't open a \(agent.title) session: CLI not found")
             return
         }
         StyleGuide.ensureExists()
-        writeWorkspace()
+        writeWorkspace(for: agent)
 
         let promptFile = agentDir.appendingPathComponent("prompt-\(UUID().uuidString).md")
         let script = agentDir.appendingPathComponent("Ode.command")
@@ -37,26 +38,54 @@ enum AgentSession {
             cd \(shellQuote(agentDir.path)) || exit 1
             PROMPT="$(cat \(shellQuote(promptFile.path)))"
             rm -f \(shellQuote(promptFile.path))
+            export PATH=\(shellQuote(cli.deletingLastPathComponent().path)):"$PATH"
             clear
-            exec \(shellQuote(claude.path)) \\
-              --add-dir \(shellQuote(AppPaths.supportDir.path)) \\
-              --permission-mode acceptEdits \\
-              --allowedTools "Bash(./test-clean:*)" \\
+            exec \(shellQuote(cli.path)) \\
+              \(sessionFlags(for: agent)) \\
               -- "$PROMPT"
             """
             try body.write(to: script, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
             NSWorkspace.shared.open(script)
         } catch {
-            Log.error("Failed to launch Claude session: \(error)")
+            Log.error("Failed to launch \(agent.title) session: \(error)")
         }
     }
 
-    /// Opens Terminal running `claude auth login`, for the setup screen.
-    static func launchLogin() {
-        guard let claude = ClaudeProcess.locateCLI() else { return }
-        let script = agentDir.appendingPathComponent("Claude Login.command")
-        let body = "#!/bin/bash\nclear\nexec \(shellQuote(claude.path)) auth login\n"
+    /// Edits to the workspace and style guide go through without asking; anything else, including
+    /// the user's MCP tools, asks as usual. `./test-clean` is pre-approved for Claude. Codex runs it
+    /// outside its sandbox (it needs the network), which the user approves once in the session.
+    private static func sessionFlags(for agent: CleanupAgent) -> String {
+        let support = shellQuote(AppPaths.supportDir.path)
+        switch agent {
+        case .claude:
+            return """
+            --add-dir \(support) \\
+              --permission-mode acceptEdits \\
+              --allowedTools "Bash(./test-clean:*)"
+            """
+        case .codex:
+            return """
+            --cd \(shellQuote(agentDir.path)) \\
+              --add-dir \(support) \\
+              --sandbox workspace-write \\
+              --ask-for-approval on-request
+            """
+        }
+    }
+
+    /// Opens Terminal running the agent's sign-in, for the setup screen.
+    static func launchLogin(_ agent: CleanupAgent) {
+        guard let cli = agent.locateCLI() else { return }
+        let script = agentDir.appendingPathComponent("\(agent.shortName) Login.command")
+        let command = agent == .claude ? "auth login" : "login"
+        let body = """
+        #!/bin/bash
+        export PATH=\(shellQuote(cli.deletingLastPathComponent().path)):"$PATH"
+        clear
+        exec \(shellQuote(cli.path)) \(command)
+
+        """
         try? body.write(to: script, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
         NSWorkspace.shared.open(script)
@@ -118,7 +147,7 @@ enum AgentSession {
 
     // MARK: - Workspace
 
-    private static func writeWorkspace() {
+    private static func writeWorkspace(for agent: CleanupAgent) {
         guard let executable = Bundle.main.executablePath else { return }
         let helper = agentDir.appendingPathComponent("test-clean")
         let helperBody = """
@@ -134,8 +163,8 @@ enum AgentSession {
             try? testsTemplate.write(to: AppPaths.testsFile, atomically: true, encoding: .utf8)
         }
 
-        let claudeMd = agentDir.appendingPathComponent("CLAUDE.md")
-        try? workspaceGuide.write(to: claudeMd, atomically: true, encoding: .utf8)
+        let guide = agentDir.appendingPathComponent(agent == .claude ? "CLAUDE.md" : "AGENTS.md")
+        try? workspaceGuide(for: agent).write(to: guide, atomically: true, encoding: .utf8)
     }
 
     private static let testsTemplate = """
@@ -146,8 +175,16 @@ enum AgentSession {
 
     """
 
-    private static var workspaceGuide: String {
-        """
+    private static func workspaceGuide(for agent: CleanupAgent) -> String {
+        let model = agent.cleanupModelName
+        let budget = Double(agent.cleanupBudget.components.seconds) + Double(agent.cleanupBudget.components.attoseconds) / 1e18
+        let sandboxNote = agent == .codex ? """
+
+        `./test-clean` runs the same cleanup as the app, which needs the network and the user's Codex
+        sign-in, so it fails inside the sandbox. Always run it with escalated permissions (outside the
+        sandbox), and suggest the user approves it for the rest of the session.
+        """ : ""
+        return """
         # Ode style assistant
 
         You're helping the user tune Ode, their push-to-talk dictation app for macOS.
@@ -156,8 +193,8 @@ enum AgentSession {
         ## How the app works
         1. The user holds a key and speaks. Apple's on-device speech recognition produces a raw transcript,
            biased towards the terms in the style guide's Vocabulary section.
-        2. The raw transcript goes to Claude Haiku with fixed cleanup rules plus the style guide, and the
-           result is pasted where they're typing. The whole step has a 2.5s budget.
+        2. The raw transcript goes to \(model) (through \(agent.title)) with fixed cleanup rules plus the style guide, and the
+           result is pasted where they're typing. The whole step has a \(budget.formatted())s budget.
         3. The app picks a mode from the frontmost app: Slack = casual with Slack emoji shortcodes;
            Mail, Outlook, Notion, Word, Pages, Superhuman, Spark, Mimestream = email/docs;
            everything else = casual with unicode emoji.
@@ -182,7 +219,7 @@ enum AgentSession {
           transcripts. Only list spellings that are never right for anyone else the user writes about.
         - `## Slack names` maps first names to Slack display names, one per line: `Priya: Priya Shah`.
           In Slack the app turns "@Priya" into "@Priya Shah" after cleanup, so the style guide only needs
-          Haiku to tag first names. Use the display name exactly as Slack shows it.
+          the cleanup model to tag first names. Use the display name exactly as Slack shows it.
         - Everything else is free-form markdown read by the cleanup model: rules, word swaps, per-app
           sections, and spoken → written examples. A heading decides where its rules apply: rules for
           every app go under a heading marked "(every app)", never under an app's heading.
@@ -197,7 +234,7 @@ enum AgentSession {
         Add `--runs N` to clean each line N times. The same line can come out differently between runs,
         and lines that do are flagged "VARIES", so use at least `--runs 2` before calling anything fixed.
         Test in the other modes too (e.g. Mail) if a rule should apply there. Output shown is the final
-        pasted text, after the app's name swaps and Slack tags.
+        pasted text, after the app's name swaps and Slack tags.\(sandboxNote)
 
         ## Regression tests
         `\(AppPaths.testsFile.path)` holds saved cases, one per line: `App | spoken | expected`.
@@ -210,16 +247,16 @@ enum AgentSession {
 
         ## Guidelines
         - Keep style.md concise (under about 150 lines). All of it goes into every dictation's prompt.
-        - Concrete spoken → written examples work better than abstract rules for Haiku.
+        - Concrete spoken → written examples work better than abstract rules for \(model).
         - Show the tricky case done right in an example; don't write a rule describing the mistake. Naming
-          the mistake ("'at' inside 'chatting' doesn't count") tends to make Haiku do it.
+          the mistake ("'at' inside 'chatting' doesn't count") tends to make the model do it.
         - Use different names in "do this" and "don't do this" examples, and vary the names across
           positive examples. A name used in every positive example gets the rule applied to it everywhere.
         - Write rules as plain instructions. Explaining why ("these are mistranscriptions because…") can
-          make Haiku print the explanation in its output.
+          make the model print the explanation in its output.
         - Check new rules against existing ones. A blanket rule like "start messages lowercase" will beat
           "capitalise names" unless it says "except names and I".
-        - Don't rely on Haiku to add words the user didn't say (surnames, titles, full names in Slack tags).
+        - Don't rely on the model to add words the user didn't say (surnames, titles, full names in Slack tags).
           It works for the names in the examples and nobody else. Stick to first names.
         - Misheard names or jargon go in Vocabulary. That fixes both recognition and cleanup.
         - Never put other people's messages, private or confidential details, or secrets in style.md.

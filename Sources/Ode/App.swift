@@ -7,7 +7,7 @@ import SwiftUI
 @MainActor
 enum Main {
     static func main() {
-        // Writing to a claude process that just died must not kill us.
+        // Writing to a cleanup process that just died must not kill us.
         signal(SIGPIPE, SIG_IGN)
         if let i = CommandLine.arguments.firstIndex(of: "--test-transcribe"), CommandLine.arguments.indices.contains(i + 1) {
             let url = URL(fileURLWithPath: CommandLine.arguments[i + 1])
@@ -85,6 +85,17 @@ enum Main {
                 }
             }
             return
+        }
+        if let i = CommandLine.arguments.firstIndex(of: "--check-agent") {
+            // What the setup screen would show for an agent's install and sign-in.
+            let name = CommandLine.arguments.indices.contains(i + 1) ? CommandLine.arguments[i + 1] : ""
+            let agent = CleanupAgent(rawValue: name.lowercased()) ?? .current
+            Task {
+                print("\(agent.title): \(agent.locateCLI()?.path ?? "not found")")
+                print(await AgentStatus.check(agent))
+                exit(0)
+            }
+            RunLoop.main.run()
         }
         if CommandLine.arguments.contains("--test-clean") {
             runCleanupTest()
@@ -180,6 +191,15 @@ enum Main {
             runs = max(1, Int(args[i + 1]) ?? 1)
             args.removeSubrange(i...(i + 1))
         }
+        var agent = CleanupAgent.current
+        if let i = args.firstIndex(of: "--agent"), args.indices.contains(i + 1) {
+            guard let chosen = CleanupAgent(rawValue: args[i + 1].lowercased()) else {
+                print("Unknown agent \(args[i + 1]). Use claude or codex.")
+                exit(2)
+            }
+            agent = chosen
+            args.removeSubrange(i...(i + 1))
+        }
         let suite = args.contains("--suite")
         let appName = args.first { !$0.hasPrefix("--") } ?? "Slack"
 
@@ -195,7 +215,8 @@ enum Main {
         }
 
         Task { @MainActor in
-            let cleaner = ClaudeCleaner()
+            let cleaner = Cleaner(agent: agent)
+            print("Cleaning up with \(agent.title) (\(agent.cleanupModel))")
             cleaner.start()
             try? await Task.sleep(for: .seconds(4))
             var failed = 0, varied = 0
@@ -265,7 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var deepgramLocked = false
     /// The Mac woke mid-dictation: rebuild the speech pipeline once that dictation is done.
     private var resetPending = false
-    private let cleaner = ClaudeCleaner()
+    private let cleaner = Cleaner()
     private let hotkeys = HotkeyMonitor()
     private let overlay = OverlayController()
     private let setup = SetupWindowController()
@@ -314,6 +335,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Accessibility.consumeAskOnLaunch() && firstRun { Accessibility.ask() }
         hotkeys.start()
         if firstRun { showSetup() }
+        // Save the agent picked by default, so the ./test-clean helper and tuning sessions keep using
+        // the same one even if another CLI is installed later.
+        CleanupAgent.current = cleaner.agent
         if cleanupEnabled { cleaner.start() }
 
         prepareTranscriber()
@@ -721,13 +745,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
-        let cleanup = item("Clean up with Claude", #selector(toggleCleanup))
+        let agent = cleaner.agent
+        let cleanup = item("Clean up with \(agent.shortName)", #selector(toggleCleanup))
         cleanup.state = cleanupEnabled ? .on : .off
         menu.addItem(cleanup)
+        let agentMenu = NSMenu()
+        for option in CleanupAgent.allCases {
+            let installed = option.locateCLI() != nil
+            let entry = item(installed ? option.title : "\(option.title) (not installed)", #selector(chooseAgent(_:)))
+            entry.representedObject = option.rawValue
+            entry.state = option == agent ? .on : .off
+            agentMenu.addItem(entry)
+        }
+        let agentItem = NSMenuItem(title: "Cleanup AI", action: nil, keyEquivalent: "")
+        agentItem.submenu = agentMenu
+        menu.addItem(agentItem)
         let feedback = item("Feedback on Last Dictation…", #selector(feedbackOnLast))
         feedback.isEnabled = !lastRaw.isEmpty
         menu.addItem(feedback)
-        menu.addItem(item("Improve My Style with Claude…", #selector(improveStyle)))
+        menu.addItem(item("Improve My Style with \(agent.shortName)…", #selector(improveStyle)))
         menu.addItem(item("Edit Style Guide File…", #selector(editStyle)))
 
         let hotkeyMenu = NSMenu()
@@ -791,19 +827,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if cleanupEnabled { cleaner.start() } else { cleaner.stop() }
     }
 
-    @objc private func feedbackOnLast() {
-        AgentSession.launch(.feedback(raw: lastRaw, cleaned: lastCleaned, app: lastAppName))
+    @objc private func chooseAgent(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let agent = CleanupAgent(rawValue: raw) else { return }
+        choose(agent)
+        // Not installed: the setup screen says how to get it.
+        if agent.locateCLI() == nil { showSetup() }
     }
 
-    @objc private func improveStyle() { AgentSession.launch(.improve) }
+    private func choose(_ agent: CleanupAgent) {
+        guard agent != cleaner.agent else { return }
+        CleanupAgent.current = agent
+        cleaner.agent = agent
+        Log.info("Cleanup AI: \(agent.rawValue)")
+        setup.update(agent: agent)
+    }
+
+    @objc private func feedbackOnLast() {
+        AgentSession.launch(.feedback(raw: lastRaw, cleaned: lastCleaned, app: lastAppName), agent: cleaner.agent)
+    }
+
+    @objc private func improveStyle() { AgentSession.launch(.improve, agent: cleaner.agent) }
 
     @objc private func openSetup() { showSetup() }
 
     private func showSetup() {
         setup.show(
+            agent: cleaner.agent,
             hotkey: hotkey,
             engine: speechEngine,
             whisperStatus: whisper.status,
+            onAgentChange: { [weak self] agent in self?.choose(agent) },
             onHotkeyChange: { [weak self] key in
                 guard let self else { return }
                 self.hotkey = key
