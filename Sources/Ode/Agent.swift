@@ -206,8 +206,11 @@ enum AgentStatus: Equatable {
         if reply == nil {
             // It quit without answering: a broken install (e.g. npm's native binary missing), so
             // reinstalling is the fix, not signing in. Stdout can close just before the exit lands.
+            // A check that timed out was killed by us, which says nothing about the install.
             for _ in 0..<20 where process.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
-            if !process.isRunning, process.terminationStatus != 0 { return .notInstalled }
+            if !process.isRunning, process.terminationReason == .exit, process.terminationStatus != 0 {
+                return .notInstalled
+            }
         }
         guard let result = reply?["result"] as? [String: Any],
               let account = result["account"] as? [String: Any]
@@ -261,7 +264,6 @@ protocol CleanupProcess: AnyObject {
     var age: TimeInterval { get }
     /// Why the last `send` returned nil, when the process knows better than "it stopped".
     var failure: String? { get }
-    var onEarlyExit: (() -> Void)? { get set }
     func isStale(styleStamp: Date?) -> Bool
     /// Send one message and wait for the final reply text (nil on error/termination).
     func send(_ content: String) async -> String?
@@ -321,7 +323,8 @@ final class CodexProcess: CleanupProcess, @unchecked Sendable {
         return failureReason
     }
 
-    var onEarlyExit: (() -> Void)?
+    /// Called if it dies or fails to start straight away. Passed in before launch so it can't be missed.
+    private let onEarlyExit: () -> Void
 
     var isAlive: Bool { process.isRunning }
     var age: TimeInterval { Date().timeIntervalSince(spawnedAt) }
@@ -330,8 +333,10 @@ final class CodexProcess: CleanupProcess, @unchecked Sendable {
 
     private enum RequestID: Int { case initialize = 1, threadStart, turnStart }
 
-    init(executable: URL, model: String, systemPrompt: String, styleStamp: Date?) throws {
+    init(executable: URL, model: String, systemPrompt: String, styleStamp: Date?,
+         onEarlyExit: @escaping () -> Void) throws {
         self.styleStamp = styleStamp
+        self.onEarlyExit = onEarlyExit
         self.model = model
         self.systemPrompt = systemPrompt
         process.executableURL = executable
@@ -358,7 +363,7 @@ final class CodexProcess: CleanupProcess, @unchecked Sendable {
             guard let self else { return }
             if self.age < 5, proc.terminationReason == .exit, proc.terminationStatus != 0 {
                 Log.error("codex exited early with status \(proc.terminationStatus)")
-                self.onEarlyExit?()
+                self.onEarlyExit()
             }
             self.resume(nil)
         }
@@ -520,7 +525,7 @@ final class CodexProcess: CleanupProcess, @unchecked Sendable {
     /// The server or thread didn't come up: stop, so the cleaner backs off before trying again.
     private func failToStart() {
         fail("Codex couldn't start")
-        onEarlyExit?()
+        onEarlyExit()
         terminate()
     }
 

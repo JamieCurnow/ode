@@ -335,6 +335,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Accessibility.consumeAskOnLaunch() && firstRun { Accessibility.ask() }
         hotkeys.start()
         if firstRun { showSetup() }
+        // Save the agent picked by default, so the ./test-clean helper and tuning sessions keep using
+        // the same one even if another CLI is installed later.
+        CleanupAgent.current = cleaner.agent
         if cleanupEnabled { cleaner.start() }
 
         prepareTranscriber()

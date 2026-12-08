@@ -144,6 +144,9 @@ final class Cleaner {
             lastSpawnFailure = Date()
             return
         }
+        let onEarlyExit: () -> Void = { [weak self] in
+            Task { @MainActor in self?.lastSpawnFailure = Date() }
+        }
         do {
             let proc: CleanupProcess
             switch agent {
@@ -152,18 +155,17 @@ final class Cleaner {
                     executable: cli,
                     model: agent.cleanupModel,
                     systemPrompt: StyleGuide.systemPrompt(),
-                    styleStamp: StyleGuide.modificationDate
+                    styleStamp: StyleGuide.modificationDate,
+                    onEarlyExit: onEarlyExit
                 )
             case .codex:
                 proc = try CodexProcess(
                     executable: cli,
                     model: agent.cleanupModel,
                     systemPrompt: StyleGuide.systemPrompt(),
-                    styleStamp: StyleGuide.modificationDate
+                    styleStamp: StyleGuide.modificationDate,
+                    onEarlyExit: onEarlyExit
                 )
-            }
-            proc.onEarlyExit = { [weak self] in
-                Task { @MainActor in self?.lastSpawnFailure = Date() }
             }
             warm = proc
         } catch {
@@ -185,7 +187,7 @@ final class ClaudeProcess: CleanupProcess, @unchecked Sendable {
     private let spawnedAt = Date()
     private let styleStamp: Date?
 
-    var onEarlyExit: (() -> Void)?
+    private let onEarlyExit: () -> Void
     let failure: String? = nil
 
     var isAlive: Bool { process.isRunning }
@@ -193,8 +195,10 @@ final class ClaudeProcess: CleanupProcess, @unchecked Sendable {
 
     func isStale(styleStamp current: Date?) -> Bool { current != styleStamp }
 
-    init(executable: URL, model: String, systemPrompt: String, styleStamp: Date?) throws {
+    init(executable: URL, model: String, systemPrompt: String, styleStamp: Date?,
+         onEarlyExit: @escaping () -> Void) throws {
         self.styleStamp = styleStamp
+        self.onEarlyExit = onEarlyExit
         process.executableURL = executable
         process.arguments = [
             "-p",
@@ -238,7 +242,7 @@ final class ClaudeProcess: CleanupProcess, @unchecked Sendable {
             guard let self else { return }
             if self.age < 5, proc.terminationReason == .exit, proc.terminationStatus != 0 {
                 Log.error("claude exited early with status \(proc.terminationStatus)")
-                self.onEarlyExit?()
+                self.onEarlyExit()
             }
             self.resume(nil)
         }
